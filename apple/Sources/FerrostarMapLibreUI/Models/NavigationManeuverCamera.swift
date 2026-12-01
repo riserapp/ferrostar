@@ -130,6 +130,12 @@ final class NavigationManeuverCamera {
     struct Viewport: Equatable {
         let size: CGSize
         let insets: UIEdgeInsets
+
+        var maneuverRiderBounds: CGRect {
+            let usableBounds = CGRect(origin: .zero, size: size).inset(by: insets)
+            // Keep the puck out of the side quarters and the top and bottom fifths.
+            return usableBounds.insetBy(dx: usableBounds.width * 0.25, dy: usableBounds.height * 0.20)
+        }
     }
 
     private weak var map: MLNMapView?
@@ -242,8 +248,9 @@ final class NavigationManeuverCamera {
             $0.followZoom != update.followZoom || $0.pitch != update.pitch ||
                 $0.automaticallyAdjustsZoom != update.automaticallyAdjustsZoom || configurationChanged
         } ?? true
-        // Route metadata can change without a new fix. Keep it for the next transition.
-        guard elapsed > 0 || settingsChanged || viewportChanged else { return }
+        // A reroute can invalidate or restore progress before the next location fix.
+        let progressAvailabilityChanged = (previous?.progress == nil) != (update.progress == nil)
+        guard elapsed > 0 || settingsChanged || viewportChanged || progressAvailabilityChanged else { return }
 
         let lastLocation = locationManager.lastLocation
         let puckLocation = update.preparedPuckLocation ?? update.location
@@ -271,7 +278,7 @@ final class NavigationManeuverCamera {
         let rider = update.location.coordinate
         let nextTurn = update.progress?.nextTurn.map { [$0] } ?? []
         let approach = update.progress?.approach
-        let baseFit = update.automaticallyAdjustsZoom
+        let baseFit = update.automaticallyAdjustsZoom && update.progress != nil
             ? cameraFitting(
                 approach?.lookaheadBounds ?? RouteBounds(from: rider, through: nextTurn),
                 using: map.camera,
@@ -317,7 +324,8 @@ final class NavigationManeuverCamera {
             toward: desiredPitch,
             maximumChange: configuration.maximumPitchDegreesPerSecond * duration
         )
-        let exitZoom = updateRoundaboutExitZoomHold(for: update, zoom: map.zoomLevel)
+        let currentZoom = map.zoomLevel
+        let exitZoom = updateRoundaboutExitZoomHold(for: update, zoom: currentZoom)
         let activeCompound = compoundManeuvers(for: update)
         var framingWeight = maneuverFramingWeight(for: update)
         if let activeCompound, let progress = update.progress, activeCompound.isApproachingSecond(in: progress) {
@@ -344,8 +352,8 @@ final class NavigationManeuverCamera {
         } else {
             maneuverFit = nil
         }
-        var desiredZoom = targetZoom(for: update, on: map, fittedZoom: baseFit?.zoom)
-        if let maneuverFit, maneuverFit.zoom < desiredZoom {
+        var desiredZoom = targetZoom(for: update, currentZoom: currentZoom, fittedZoom: baseFit?.zoom)
+        if update.automaticallyAdjustsZoom, let maneuverFit, maneuverFit.zoom < desiredZoom {
             let fitZoom = max(configuration.zoomRange.lowerBound, maneuverFit.zoom)
             desiredZoom += (fitZoom - desiredZoom) * framingWeight
         }
@@ -353,9 +361,9 @@ final class NavigationManeuverCamera {
             desiredZoom = max(desiredZoom, exitZoom)
         }
         desiredZoom = min(map.maximumZoomLevel, max(map.minimumZoomLevel, desiredZoom))
-        let zoom = animatedZoom(toward: desiredZoom, from: map.zoomLevel, for: update, duration: duration)
+        let zoom = animatedZoom(toward: desiredZoom, from: currentZoom, for: update, duration: duration)
         if let maneuverFit {
-            // Keep the rider in frame while the existing zoom animation widens the map.
+            // Keep the rider in frame while zooming out or when manual zoom is tighter than the turn fit.
             let centerWeight = min(framingWeight, pow(2, maneuverFit.zoom - zoom))
             pose.centerCoordinate = Self.interpolatedCoordinate(
                 from: rider, to: maneuverFit.center, fraction: centerWeight
@@ -369,6 +377,11 @@ final class NavigationManeuverCamera {
                stabilization: stabilization, on: map
            ) {
             pose.centerCoordinate = displayedCenter
+        }
+        let edgePadding = longSegmentPadding(for: update, viewport: viewport, maneuverWeight: framingWeight)
+        if maneuverFit != nil {
+            limitManeuverCenter(for: rider, pose: pose, zoom: zoom, viewport: viewport,
+                                edgePadding: edgePadding, on: map)
         }
         pose.altitude = MLNAltitudeForZoomLevel(zoom, pose.pitch, pose.centerCoordinate.latitude, map.bounds.size)
         if hasNewPosition {
@@ -384,13 +397,55 @@ final class NavigationManeuverCamera {
             pose,
             withDuration: duration,
             animationTimingFunction: CAMediaTimingFunction(name: .linear),
-            edgePadding: longSegmentPadding(for: update, viewport: viewport, maneuverWeight: framingWeight),
+            edgePadding: edgePadding,
             completionHandler: nil
         )
     }
 
+    private func limitManeuverCenter(
+        for rider: CLLocationCoordinate2D, pose: MLNMapCamera, zoom: Double,
+        viewport: Viewport, edgePadding: UIEdgeInsets, on map: MLNMapView
+    ) {
+        let proposedCenter = pose.centerCoordinate
+        let projection = map.mapProjection()
+        let insets = UIEdgeInsets(
+            top: viewport.insets.top + edgePadding.top,
+            left: viewport.insets.left + edgePadding.left,
+            bottom: viewport.insets.bottom + edgePadding.bottom,
+            right: viewport.insets.right + edgePadding.right
+        )
+        let fraction = Self.maximumManeuverCenterFraction(in: viewport.maneuverRiderBounds) { fraction in
+            pose.centerCoordinate = Self.interpolatedCoordinate(from: rider, to: proposedCenter, fraction: fraction)
+            pose.altitude = MLNAltitudeForZoomLevel(zoom, pose.pitch, pose.centerCoordinate.latitude, viewport.size)
+            projection.setCamera(pose, with: insets)
+            return projection.convert(rider)
+        }
+        pose.centerCoordinate = Self.interpolatedCoordinate(from: rider, to: proposedCenter, fraction: fraction)
+    }
+
+    static func maximumManeuverCenterFraction(
+        in riderBounds: CGRect, projectedRider: (Double) -> CGPoint
+    ) -> Double {
+        guard !riderBounds.isEmpty else { return 0 }
+        if riderBounds.contains(projectedRider(1)) { return 1 }
+        guard riderBounds.contains(projectedRider(0)) else { return 0 }
+
+        // Find the furthest usable shift under the target zoom, pitch, and bearing.
+        var inside = 0.0
+        var outside = 1.0
+        for _ in 0..<7 {
+            let midpoint = (inside + outside) / 2
+            if riderBounds.contains(projectedRider(midpoint)) {
+                inside = midpoint
+            } else {
+                outside = midpoint
+            }
+        }
+        return inside
+    }
+
     private func longSegmentPadding(for update: Update, viewport: Viewport, maneuverWeight: Double) -> UIEdgeInsets {
-        guard update.automaticallyAdjustsZoom, update.location.course.isFinite, update.location.course >= 0,
+        guard update.location.course.isFinite, update.location.course >= 0,
               let longSegment = update.configuration.routeLookahead?.longSegment,
               longSegment.riderAnchorOffset > 0, let progress = update.progress else { return .zero }
 
@@ -403,7 +458,7 @@ final class NavigationManeuverCamera {
     private func targetHeading(for update: Update) -> CLLocationDirection? {
         let course = update.location.course
         guard course.isFinite, course >= 0 else { return nil }
-        guard update.automaticallyAdjustsZoom, let anticipation = update.configuration.bearingAnticipation,
+        guard let anticipation = update.configuration.bearingAnticipation,
               update.location.speed.isFinite, update.location.speed >= anticipation.minimumSpeed,
               let target = update.progress?.approach?.bearingTarget,
               let roadBearing = Self.bearing(from: update.location.coordinate, to: target.coordinate)
@@ -481,11 +536,12 @@ final class NavigationManeuverCamera {
         }
     }
 
-    private func targetZoom(for update: Update, on map: MLNMapView, fittedZoom: Double?) -> Double {
+    func targetZoom(for update: Update, currentZoom: Double, fittedZoom: Double?) -> Double {
         guard update.automaticallyAdjustsZoom, let progress = update.progress else {
             previousProgress = nil
             closeTurnZoom = nil
-            return update.followZoom
+            // Hold the visible scale while a reroute has no usable progress.
+            return update.automaticallyAdjustsZoom ? currentZoom : update.followZoom
         }
 
         let configuration = update.configuration
@@ -494,7 +550,7 @@ final class NavigationManeuverCamera {
                progress.remainingStepCount == previousProgress.remainingStepCount - 1,
                previousProgress.nextTurn != nil, previousProgress.distanceToTurn <= hold.completedTurnDistance,
                progress.nextTurn != nil, progress.distanceToTurn <= hold.nextTurnDistance {
-                closeTurnZoom = min(configuration.zoomRange.upperBound, map.zoomLevel)
+                closeTurnZoom = min(configuration.zoomRange.upperBound, currentZoom)
             } else {
                 // Start easing back toward the fitted zoom as soon as there's room after the turn.
                 closeTurnZoom = nil
@@ -504,7 +560,7 @@ final class NavigationManeuverCamera {
 
         let fittedTarget = min(
             configuration.zoomRange.upperBound,
-            max(configuration.minimumZoom(for: update.location.speed), fittedZoom ?? map.zoomLevel)
+            max(configuration.minimumZoom(for: update.location.speed), fittedZoom ?? currentZoom)
         )
         return max(fittedTarget, closeTurnZoom ?? fittedTarget)
     }
@@ -529,8 +585,7 @@ final class NavigationManeuverCamera {
     }
 
     private func maneuverFramingWeight(for update: Update) -> Double {
-        guard update.automaticallyAdjustsZoom,
-              let range = update.configuration.maneuverFraming?.distanceRange,
+        guard let range = update.configuration.maneuverFraming?.distanceRange,
               let distance = update.progress?.distanceToTurn else { return 0 }
         if distance <= range.lowerBound { return 1 }
         if distance >= range.upperBound { return 0 }
@@ -564,7 +619,7 @@ final class NavigationManeuverCamera {
     }
 
     private func compoundManeuvers(for update: Update) -> RouteProgress.CompoundManeuvers? {
-        guard update.automaticallyAdjustsZoom, let progress = update.progress else {
+        guard let progress = update.progress else {
             compoundManeuvers = nil
             return nil
         }

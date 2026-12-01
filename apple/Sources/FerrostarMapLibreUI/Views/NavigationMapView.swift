@@ -52,7 +52,7 @@ public struct NavigationMapView: View {
     ///     Keep manager instances stable (do not construct inline in `body`).
     ///   - followCameraConfiguration: Opt in to route-aware course following with the given settings.
     ///     Pass nil to use the map's built-in follow camera.
-    ///   - automaticallyAdjustsFollowZoom: Use route progress to adjust zoom in the route-aware camera.
+    ///   - automaticallyAdjustsFollowZoom: Use route progress to adjust zoom. Centering and bearing still follow the route at a fixed zoom.
     ///   - navigationStateUpdates: Optional main-thread updates to drive the follow camera between SwiftUI redraws.
     ///   - onStyleLoaded: The map's style has loaded and the camera can be manipulated (e.g. to user tracking).
     ///   - makeMapContent: Custom maplibre symbols to display on the map view.
@@ -219,7 +219,7 @@ public struct NavigationMapView: View {
             let outgoingPath: [NavigationManeuverCamera.RouteProgress.Turn]
             let compoundManeuvers: NavigationManeuverCamera.RouteProgress.CompoundManeuvers?
             if let framing = followCameraConfiguration.maneuverFraming, let outgoingStep, let nextTurn,
-               automaticallyAdjustsFollowZoom, distance < framing.distanceRange.upperBound {
+               distance < framing.distanceRange.upperBound {
                 compoundManeuvers = makeCompoundManeuvers(
                     in: steps, from: nextTurn, outgoingStep: outgoingStep, framing: framing
                 )
@@ -243,13 +243,13 @@ public struct NavigationMapView: View {
                     shouldHoldZoomAfterManeuver(currentStep: currentStep, outgoingStep: outgoingStep),
                 outgoingPath: outgoingPath,
                 compoundManeuvers: compoundManeuvers,
-                approach: automaticallyAdjustsFollowZoom ? makeApproach(
+                approach: makeApproach(
                     in: navigationState,
                     steps: steps,
                     from: location,
                     distanceToTurn: distance,
                     configuration: followCameraConfiguration
-                ) : nil
+                )
             )
         } else {
             progress = nil
@@ -313,7 +313,7 @@ public struct NavigationMapView: View {
         )
 
         let lookaheadBounds: NavigationManeuverCamera.RouteBounds?
-        if let lookahead = configuration.routeLookahead {
+        if automaticallyAdjustsFollowZoom, let lookahead = configuration.routeLookahead {
             let spacings = steps.dropFirst().prefix(3).map(\.distance)
             let distance = lookahead.distance(
                 for: rider.speed, maneuverSpacings: spacings, distanceToTurn: distanceToTurn
