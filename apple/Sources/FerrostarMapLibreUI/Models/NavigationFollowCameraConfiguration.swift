@@ -56,6 +56,7 @@ public struct NavigationFollowCameraConfiguration: Equatable {
         let compoundManeuverDistance: CLLocationDistance?
         let framesRoundaboutsThroughExit: Bool
         let roundaboutExitZoomHoldDistance: CLLocationDistance
+        let maximumRiderDisplacement: CGFloat?
 
         /// Fully frame the nearby maneuver at the lower bound, fading to rider-centered
         /// framing by the upper bound. Include up to outgoingDistance meters after the turn.
@@ -66,13 +67,16 @@ public struct NavigationFollowCameraConfiguration: Equatable {
         /// when the route identifies them, independent of their separation.
         /// Set roundaboutExitZoomHoldDistance to keep the exit zoom as a minimum for that
         /// many meters traveled along the route after a recognized roundabout exit.
+        /// Set maximumRiderDisplacement to limit how far maneuver framing can move the puck
+        /// from its follow anchor, in screen points. Zero holds the anchor through turns.
         public init(
             distanceRange: ClosedRange<CLLocationDistance>,
             outgoingDistance: CLLocationDistance,
             viewportPadding: CGFloat = 0,
             compoundManeuverDistance: CLLocationDistance? = nil,
             framesRoundaboutsThroughExit: Bool = false,
-            roundaboutExitZoomHoldDistance: CLLocationDistance = 0
+            roundaboutExitZoomHoldDistance: CLLocationDistance = 0,
+            maximumRiderDisplacement: CGFloat? = nil
         ) {
             self.distanceRange = distanceRange
             self.outgoingDistance = max(0, outgoingDistance)
@@ -81,6 +85,7 @@ public struct NavigationFollowCameraConfiguration: Equatable {
             self.framesRoundaboutsThroughExit = framesRoundaboutsThroughExit
             self.roundaboutExitZoomHoldDistance = roundaboutExitZoomHoldDistance.isFinite
                 ? max(0, roundaboutExitZoomHoldDistance) : 0
+            self.maximumRiderDisplacement = maximumRiderDisplacement.flatMap { $0.isFinite ? max(0, $0) : nil }
         }
     }
 
@@ -88,17 +93,21 @@ public struct NavigationFollowCameraConfiguration: Equatable {
         public struct LongSegment: Equatable {
             let distanceToTurnRange: ClosedRange<CLLocationDistance>
             let riderAnchorOffset: CGFloat
+            let keepsRiderAnchorWhileFollowing: Bool
 
             /// Blends into a longer lookahead over a range of distances to the next turn.
             /// At and above the upper bound, the camera fits the rest of the current step.
             /// Distances are in meters. The optional rider anchor offset shifts the rider down
             /// by a fraction of the usable viewport height, from zero up to but excluding one half.
+            /// Keeping the anchor while following preserves this offset through turns and reroutes.
             public init(
                 distanceToTurnRange: ClosedRange<CLLocationDistance>,
-                riderAnchorOffset: CGFloat = 0
+                riderAnchorOffset: CGFloat = 0,
+                keepsRiderAnchorWhileFollowing: Bool = false
             ) {
                 self.distanceToTurnRange = distanceToTurnRange
                 self.riderAnchorOffset = (0..<0.5).contains(riderAnchorOffset) ? riderAnchorOffset : 0
+                self.keepsRiderAnchorWhileFollowing = keepsRiderAnchorWhileFollowing
             }
 
             func weight(for distanceToTurn: CLLocationDistance) -> Double {

@@ -378,10 +378,12 @@ final class NavigationManeuverCamera {
            ) {
             pose.centerCoordinate = displayedCenter
         }
-        let edgePadding = longSegmentPadding(for: update, viewport: viewport, maneuverWeight: framingWeight)
-        if maneuverFit != nil {
-            limitManeuverCenter(for: rider, pose: pose, zoom: zoom, viewport: viewport,
-                                edgePadding: edgePadding, on: map)
+        let edgePadding = riderAnchorPadding(for: update, viewport: viewport, maneuverWeight: framingWeight)
+        if maneuverFit != nil, let framing = configuration.maneuverFraming {
+            limitManeuverCenter(
+                for: rider, pose: pose, zoom: zoom, viewport: viewport,
+                edgePadding: edgePadding, maximumDisplacement: framing.maximumRiderDisplacement, on: map
+            )
         }
         pose.altitude = MLNAltitudeForZoomLevel(zoom, pose.pitch, pose.centerCoordinate.latitude, map.bounds.size)
         if hasNewPosition {
@@ -404,7 +406,7 @@ final class NavigationManeuverCamera {
 
     private func limitManeuverCenter(
         for rider: CLLocationCoordinate2D, pose: MLNMapCamera, zoom: Double,
-        viewport: Viewport, edgePadding: UIEdgeInsets, on map: MLNMapView
+        viewport: Viewport, edgePadding: UIEdgeInsets, maximumDisplacement: CGFloat?, on map: MLNMapView
     ) {
         let proposedCenter = pose.centerCoordinate
         let projection = map.mapProjection()
@@ -414,7 +416,9 @@ final class NavigationManeuverCamera {
             bottom: viewport.insets.bottom + edgePadding.bottom,
             right: viewport.insets.right + edgePadding.right
         )
-        let fraction = Self.maximumManeuverCenterFraction(in: viewport.maneuverRiderBounds) { fraction in
+        let fraction = Self.maximumManeuverCenterFraction(
+            in: viewport.maneuverRiderBounds, maximumDisplacement: maximumDisplacement
+        ) { fraction in
             pose.centerCoordinate = Self.interpolatedCoordinate(from: rider, to: proposedCenter, fraction: fraction)
             pose.altitude = MLNAltitudeForZoomLevel(zoom, pose.pitch, pose.centerCoordinate.latitude, viewport.size)
             projection.setCamera(pose, with: insets)
@@ -424,18 +428,28 @@ final class NavigationManeuverCamera {
     }
 
     static func maximumManeuverCenterFraction(
-        in riderBounds: CGRect, projectedRider: (Double) -> CGPoint
+        in riderBounds: CGRect, maximumDisplacement: CGFloat? = nil, projectedRider: (Double) -> CGPoint
     ) -> Double {
-        guard !riderBounds.isEmpty else { return 0 }
-        if riderBounds.contains(projectedRider(1)) { return 1 }
-        guard riderBounds.contains(projectedRider(0)) else { return 0 }
+        guard !riderBounds.isEmpty, maximumDisplacement != 0 else { return 0 }
+        if let maximumDisplacement, min(riderBounds.width, riderBounds.height) <= 2 * maximumDisplacement {
+            return 0
+        }
+        let anchor = maximumDisplacement.map { _ in projectedRider(0) }
+        func contains(_ point: CGPoint) -> Bool {
+            guard riderBounds.contains(point) else { return false }
+            guard let anchor, let maximumDisplacement else { return true }
+            return hypot(point.x - anchor.x, point.y - anchor.y) <= maximumDisplacement
+        }
+
+        if contains(projectedRider(1)) { return 1 }
+        guard contains(anchor ?? projectedRider(0)) else { return 0 }
 
         // Find the furthest usable shift under the target zoom, pitch, and bearing.
         var inside = 0.0
         var outside = 1.0
         for _ in 0..<7 {
             let midpoint = (inside + outside) / 2
-            if riderBounds.contains(projectedRider(midpoint)) {
+            if contains(projectedRider(midpoint)) {
                 inside = midpoint
             } else {
                 outside = midpoint
@@ -444,12 +458,19 @@ final class NavigationManeuverCamera {
         return inside
     }
 
-    private func longSegmentPadding(for update: Update, viewport: Viewport, maneuverWeight: Double) -> UIEdgeInsets {
-        guard update.location.course.isFinite, update.location.course >= 0,
-              let longSegment = update.configuration.routeLookahead?.longSegment,
-              longSegment.riderAnchorOffset > 0, let progress = update.progress else { return .zero }
+    private func riderAnchorPadding(for update: Update, viewport: Viewport, maneuverWeight: Double) -> UIEdgeInsets {
+        guard let longSegment = update.configuration.routeLookahead?.longSegment,
+              longSegment.riderAnchorOffset > 0 else { return .zero }
 
-        let weight = CGFloat(longSegment.weight(for: progress.distanceToTurn) * (1 - maneuverWeight))
+        let weight: CGFloat
+        if longSegment.keepsRiderAnchorWhileFollowing {
+            weight = 1
+        } else if update.location.course.isFinite, update.location.course >= 0, let progress = update.progress {
+            weight = CGFloat(longSegment.weight(for: progress.distanceToTurn) * (1 - maneuverWeight))
+        } else {
+            return .zero
+        }
+
         let height = max(0, viewport.size.height - viewport.insets.top - viewport.insets.bottom)
         // MapLibre centers the rider in the padded map area.
         return .init(top: 2 * height * longSegment.riderAnchorOffset * weight, left: 0, bottom: 0, right: 0)

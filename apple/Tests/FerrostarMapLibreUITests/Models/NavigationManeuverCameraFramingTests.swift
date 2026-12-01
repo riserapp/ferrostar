@@ -39,4 +39,42 @@ final class NavigationManeuverCameraFramingTests: XCTestCase {
         }
         XCTAssertEqual(fraction, 0)
     }
+
+    @MainActor
+    func testCapsDiagonalMovementFromTheFollowAnchor() {
+        let bounds = CGRect(x: 0, y: 0, width: 200, height: 150)
+        func projectedRider(_ fraction: Double) -> CGPoint {
+            CGPoint(x: 100 + 50 * fraction, y: 100 - 50 * fraction)
+        }
+
+        let fraction = NavigationManeuverCamera.maximumManeuverCenterFraction(
+            in: bounds, maximumDisplacement: 18, projectedRider: projectedRider
+        )
+        let point = projectedRider(fraction)
+        XCTAssertGreaterThan(fraction, 0)
+        XCTAssertLessThanOrEqual(hypot(point.x - 100, point.y - 100), 18)
+        XCTAssertEqual(fraction, 18 / hypot(50, 50), accuracy: 1.0 / 128)
+    }
+
+    @MainActor
+    func testViewportBoundaryCanLimitMovementBeforeTheDisplacementCap() {
+        let bounds = CGRect(x: 0, y: 0, width: 200, height: 150)
+        let fraction = NavigationManeuverCamera.maximumManeuverCenterFraction(
+            in: bounds, maximumDisplacement: 18
+        ) { fraction in
+            CGPoint(x: 195 + 20 * fraction, y: 100)
+        }
+        XCTAssertEqual(fraction, 0.25, accuracy: 1.0 / 128)
+    }
+
+    @MainActor
+    func testKeepsTheFollowAnchorFixedInATightViewport() {
+        let bounds = CGRect(x: 0, y: 0, width: 30, height: 100)
+        let fraction = NavigationManeuverCamera.maximumManeuverCenterFraction(
+            in: bounds, maximumDisplacement: 18
+        ) { fraction in
+            CGPoint(x: 15 + 10 * fraction, y: 50)
+        }
+        XCTAssertEqual(fraction, 0)
+    }
 }
